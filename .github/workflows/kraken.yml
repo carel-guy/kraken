@@ -1,125 +1,150 @@
-name: ci
+name: kraken
+
 on:
-    workflow_call:
-      secrets:
-        KRAKEN_DEPLOY_KEY:
-          required: false
-permissions:
-  contents: read
+  workflow_call:
+    secrets:
+      KRAKEN_DEPLOY_KEY:
+        required: false
+    outputs:
+      digest:
+        description: Digest de l'image poussée (vide hors main)
+        value: ${{ jobs.build-push.outputs.digest }}
+      kraken_sha:
+        description: Commit de ce workflow réutilisable (pour checkout de kraken à la même version)
+        value: ${{ jobs.build-push.outputs.kraken_sha }}
+
 jobs:
-    lint-test:
-        runs-on: ubuntu-latest
-        steps:
-          - name: Recuperer le code
-            uses: actions/checkout@v7
+  lint-test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check .
+      - name: Tests unitaires du job
+        run: pytest -q -m "not quality" --junitxml=reports/junit-unit.xml --cov=app
+      - name: Porte qualité (pytest -m quality)
+        run: pytest -q -m quality --junitxml=reports/junit-quality.xml --cov=app --cov-append --cov-report=xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: test-report
+          path: reports/
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage.xml
 
-          - name: Configurer python
-            uses: actions/setup-python@v7
-            with:
-              python-version: "3.12"
-              cache: pip
-              cache-dependency-path: requirements-dev.txt
-          - name: Installer les dependances
-            run: pip install -r requirements-dev.txt
-          - name: Lancer Ruff
-            run: ruff check .
-
-          - name: Lancer Pytest
-            run: pytest -q --junitxml=reports/junit.xml
-        
-          - name: Upload Test Report
-            if: always()
-            uses: actions/upload-artifact@v7
-            with:
-              name: rapport-tests
-              path: reports/junit.xml
-    build-push:
-        needs: lint-test
-        runs-on: ubuntu-latest
-        permissions:
-          contents: read
-          packages: write
-        steps:
-          - name: Recuperer le code
-            uses: actions/checkout@v7
-
-          - name: preparer le nom de l'image
-            shell: bash
-            run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-
-          - name: Se connecter a ghcr.io
-            if: ${{ github.ref == 'refs/heads/main' }}
-            uses: docker/login-action@v4
-            with:
-              registry: ghcr.io
-              username: ${{ github.actor }}
-              password: ${{ secrets.GITHUB_TOKEN }}
-
-          - name: Construire et publier l'image
-            uses: docker/build-push-action@v7
-            with:
-                context: .
-                file: ./dockerfile
-                push: ${{ github.ref == 'refs/heads/main' }}
-                tags: ${{ env.IMAGE }}:${{ github.sha }}
-                labels: |
-                  org.opencontainers.image.revision=${{ github.sha }}
-                  org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-    deploy:
-        needs: build-push
+  build-push:
+    needs: lint-test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      kraken_sha: ${{ job.workflow_sha }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Nom d'image en minuscules (GHCR l'exige)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v4
         if: github.ref == 'refs/heads/main'
-        runs-on: ubuntu-latest
-        permissions:
-          contents: read
-        concurrency:
-          group: kraken-deploy-${{ github.repository_owner }}
-          cancel-in-progress: false
-        steps:
-          - uses: actions/checkout@v7
-          - name: Kraken repo (render_dag.py)
-            uses: actions/checkout@v7
-            with:
-              repository: ${{ github.repository_owner }}/kraken
-              path: kraken
-          - name: deployments repo (deploy key)
-            uses: actions/checkout@v7
-            with:
-              repository: ${{ github.repository_owner }}/deployments
-              ssh-key: ${{ secrets.KRAKEN_DEPLOY_KEY }}
-              path: deployments
-          - name: Rendre le DAG et le pousser
-            env:
-              DAG_ID: ${{ github.event.repository.name }}
-              IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
-            run: |
-              set -euo pipefail
-              if [ ! -f kraken.yml ]; then
-                echo "Pas de kraken.yml : pas de déploiement"
-                exit 0
-              fi
-              pip install -q pyyaml==6.0.3
-              python3 kraken/scripts/render_dag.py \
-                --manifest kraken.yml \
-                --dag-id "$DAG_ID" \
-                --image "${IMAGE,,}" \
-                --commit "$GITHUB_SHA" \
-                --out-dir deployments/dags
-              cd deployments
-              git config user.name "kraken-bot"
-              git config user.email "kraken-bot@users.noreply.github.com"
-              git add dags/
-              if git diff --cached --quiet; then
-                echo "DAG inchangé"
-                exit 0
-              fi
-              git commit -m "deploy ${DAG_ID} ${GITHUB_SHA}"
-              for essai in 1 2 3; do
-                if git pull --rebase -q origin main && git push -q origin HEAD:main; then
-                  echo "DAG poussé (essai $essai)"
-                  exit 0
-                fi
-                git rebase --abort 2>/dev/null || true
-                sleep 5
-              done
-              echo "Échec du push vers deployments après 3 essais"
-              exit 1
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./dockerfile
+          push: ${{ github.ref == 'refs/heads/main' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+
+  deploy-dev:
+    needs: build-push
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    concurrency:
+      group: kraken-deploy-${{ github.repository_owner }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - name: Kraken repo (render_dag.py)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/kraken
+          # Le code qui manipule la clé de déploiement est celui du workflow appelé, pas la branche par défaut.
+          ref: ${{ job.workflow_sha }}
+          path: kraken
+      - name: deployments repo (deploy key A)
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/deployments
+          ssh-key: ${{ secrets.KRAKEN_DEPLOY_KEY }}
+          path: deployments
+      - name: Rendre le DAG dev et le pousser
+        env:
+          DAG_ID: ${{ github.event.repository.name }}
+          DIGEST: ${{ needs.build-push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [ ! -f kraken.yml ]; then
+            echo "Pas de kraken.yml : pas de déploiement"
+            exit 0
+          fi
+          # Seul le dernier commit de main va en dev : relancer un vieux run ne remet pas dev en arrière.
+          LAST=$(git ls-remote origin refs/heads/main | cut -f1)
+          if [ "$LAST" != "$GITHUB_SHA" ]; then
+            echo "ERREUR : ${GITHUB_SHA} n'est pas le dernier commit de main (${LAST}). Suis le dernier run ; pour revenir en arrière : git revert."
+            exit 1
+          fi
+          if [ -z "$DIGEST" ]; then
+            echo "ERREUR : digest de l'image absent (build-push)"
+            exit 1
+          fi
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}@${DIGEST}"
+          pip install -q pyyaml==6.0.3
+          cd deployments
+          # Migration D3 -> D4 : l'ancien DAG à plat (dags/<job>.py) disparaît.
+          git rm -q --ignore-unmatch "dags/${DAG_ID}.py"
+          cd ..
+          python3 kraken/scripts/render_dag.py \
+            --manifest kraken.yml \
+            --dag-id "$DAG_ID" \
+            --image "$IMAGE" \
+            --commit "$GITHUB_SHA" \
+            --env dev \
+            --out-dir deployments/dags
+          cd deployments
+          git config user.name "kraken-bot"
+          git config user.email "kraken-bot@users.noreply.github.com"
+          git add dags/
+          if git diff --cached --quiet; then
+            echo "DAG inchangé"
+            exit 0
+          fi
+          git commit -m "deploy ${DAG_ID}-dev ${GITHUB_SHA}"
+          for essai in 1 2 3; do
+            if git pull --rebase -q origin main && git push -q origin HEAD:main; then
+              echo "DAG dev poussé (essai $essai)"
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            sleep 5
+          done
+          echo "Échec du push vers deployments après 3 essais"
+          exit 1
